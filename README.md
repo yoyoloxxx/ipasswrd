@@ -1,145 +1,94 @@
 # IPasswrd
 
-Free, cross-platform password manager. A full alternative to Kaspersky Password Manager, built on an
-own end-to-end-encrypted vault so the same data works on Windows, iPhone and Android.
+A local password manager for Windows with end-to-end encryption, browser autofill, passkeys and a built-in TOTP authenticator. There is no IPasswrd server: the vault stays on the device, and optional sync moves only the encrypted file through the user's own iCloud Drive or Google Drive.
 
-**Download for Windows:** https://yoyoloxxx.github.io/ipasswrd/ — installs in one click and updates itself.
+**Download (Windows):** https://yoyoloxxx.github.io/ipasswrd/
 
-**Status: the Windows app has shipped.** Encrypted vault (Argon2id + AES-256-GCM), full GUI, browser
-autofill via the bundled extension (passwords, cards, forms, several accounts per site), passkeys,
-built-in TOTP authenticator, breach check against Have I Been Pwned (k-anonymity), password generator,
-Windows Hello quick unlock (TPM-backed), optional sync through the user's own iCloud Drive / Google
-Drive (only the encrypted file ever leaves the device), in-memory key protection, anti-screenshot mode,
-and automatic updates from GitHub Releases. Android and iOS apps are in progress on the same core.
+## What it does
 
-## Repository layout
+- Encrypted vault (Argon2id + AES-256-GCM)
+- Desktop GUI (Avalonia)
+- Browser autofill via a bundled extension (passwords, cards, forms, several accounts per site)
+- Passkeys
+- Built-in TOTP authenticator
+- Breach check against Have I Been Pwned (k-anonymity)
+- Password generator
+- Windows Hello quick unlock (TPM-backed)
+- Optional sync of the encrypted vault file through the user's iCloud Drive or Google Drive
+- In-memory key protection and anti-screenshot mode
+- Automatic updates from GitHub Releases
 
-```
-ipasswrd/
-├─ core/       IPasswrd.Core — the encrypted-vault engine, shared by every platform
-├─ windows/    Avalonia desktop app, native-messaging Host, browser extension, build scripts
-├─ mobile/     Android + iOS — one .NET MAUI project (plus the iOS AutoFill extension)
-├─ docs/       download page + privacy policy (GitHub Pages)
-├─ tests/      xUnit suite for the security core
-├─ tools/     dev CLI, import checker, packaging/screenshot scripts
-└─ reference/  executable Python spec of the crypto scheme
-```
+## How it works
 
-## Architecture decisions
+The vault is the source of truth. A master password derives a key-encryption key; a random data-encryption key wraps every record. Changing the master password re-wraps the DEK and does not re-encrypt records.
 
-- **Own encrypted vault is the source of truth.** We hold the data ourselves, encrypted with a key only
-  the user's master password can produce. Because the vault is our own format, the underlying OS does not
-  matter, which is exactly what makes one codebase work on Windows, iPhone and Android (the model Bitwarden
-  and Proton Pass use). Apple Passwords and Google Credential Manager are used for *import* and, on their
-  own platforms, as a *mirror* so the OS-native autofill keeps working.
-- **Stack: C# everywhere.** Avalonia on desktop, .NET MAUI on mobile, one plain-.NET core with no UI
-  dependency underneath both.
-- **Order: Windows first, mobile next** — on the same core.
-- **Sync is transport-agnostic.** The vault serialises to one self-contained encrypted blob, so *how* it
-  syncs (iCloud Drive today, Google Drive for Android) is a swappable decision. The core neither knows nor cares.
-
-## The vault scheme
-
-Envelope encryption with a key-encryption-key / data-encryption-key split:
-
-```
-master password ──Argon2id(salt, params)──▶  KEK (key-encryption key)
-random 32-byte DEK (data-encryption key)
-wrappedKey  = AES-256-GCM(KEK, DEK,  aad = "ipasswrd/vault-key/v1")
-each record = AES-256-GCM(DEK, json(item), aad = "ipasswrd/record/v1/" + id)
+```mermaid
+flowchart LR
+  MP[Master password] --> KDF["Argon2id (salt, params)"]
+  KDF --> KEK[KEK]
+  DEK[Random 32-byte DEK] --> WRAP["AES-256-GCM wrap"]
+  KEK --> WRAP
+  WRAP --> WK[wrappedKey]
+  ITEM[Item JSON] --> REC["AES-256-GCM record"]
+  DEK --> REC
+  REC --> FILE[vault.ipvault]
 ```
 
-Why this shape:
+AAD binds each record to its id, so swapped or reordered ciphertexts fail authentication. At runtime the unwrapped DEK is shielded with `CryptProtectMemory` and wiped on lock.
 
-- **KEK/DEK split** — changing the master password only re-wraps the tiny DEK; records are never
-  re-encrypted. Fast, and it means the master password never directly touches record data.
-- **AAD binds every record to its id** — an attacker who reorders or swaps ciphertexts in the file gets
-  authentication failures, not silently mixed-up entries.
-- **AES-256-GCM** is authenticated: any tampering (or a wrong master password) is detected, never
-  silently accepted.
+| Concern | Choice |
+|---|---|
+| Key derivation | Argon2id, m=64 MiB, t=3, p=1 (`Konscious.Security.Cryptography.Argon2`) |
+| Authenticated encryption | AES-256-GCM, random 96-bit nonce per encryption |
+| Randomness | `RandomNumberGenerator` for salts, nonces and the DEK |
 
-At runtime the unwrapped DEK is additionally shielded in memory (`CryptProtectMemory`) and wiped on lock.
+Apple Passwords and Google Credential Manager are used for import and, on their platforms, as a mirror so OS-native autofill keeps working.
 
-### Cryptographic choices
+## Stack
 
-| Concern | Choice | Notes |
-|---|---|---|
-| Key derivation | **Argon2id**, m=64 MiB, t=3, p=1 | Mobile-safe strong baseline, ≈ Bitwarden's default, well above OWASP's 19 MiB minimum. Params are stored in the vault header, so they can be raised later and the vault re-derived. |
-| Authenticated encryption | **AES-256-GCM** | Built into .NET on every platform, hardware-accelerated. Random 96-bit nonce per encryption. |
-| Argon2id library | `Konscious.Security.Cryptography.Argon2` | Pure-managed, so it works on iOS/Android with no native dependency. |
-| Randomness | `RandomNumberGenerator` (CSPRNG) | For salts, nonces and the DEK. |
+C# / .NET 10 — `IPasswrd.Core` is a UI-free library shared by every client. Avalonia on Windows, .NET MAUI for Android and iOS (in progress). An executable Python spec of the same crypto scheme lives in `reference/`.
 
-## Build & test
+```
+core/       Encrypted-vault engine
+windows/    Avalonia app, native-messaging host, browser extension, installers
+mobile/     Android + iOS (MAUI) and the iOS AutoFill extension
+docs/       Download page and privacy policy (GitHub Pages)
+tests/      xUnit suite for the security core
+tools/      Dev CLI, import checker, packaging scripts
+reference/  Python spec of the crypto scheme
+```
 
-Requires the .NET 10 SDK (LTS).
+## Quick start
+
+Requires the .NET 10 SDK.
 
 ```bash
-# from the repo root
-dotnet test                      # builds everything and runs the security-core test suite
-
-# or per project
+dotnet test                      # build and run the security-core tests
 dotnet build core/IPasswrd.Core
 dotnet test  tests/IPasswrd.Core.Tests
+
+cd reference && python3 test_vault_reference.py
 ```
 
-Windows packaging lives in `windows/`: `publish-installer.cmd <version>` builds the Velopack installer
-and update packages, `upload-release.cmd <version>` publishes them to GitHub Releases. Mobile CI builds
-run from `.github/workflows/`.
+Windows packaging is in `windows/`: `publish-installer.cmd <version>` builds the Velopack installer, `upload-release.cmd <version>` publishes it to GitHub Releases.
 
-## Verification
-
-The security scheme is pinned by a test suite that asserts one property each: round-trip, wrong-password
-rejection, tamper detection on records and on the wrapped key, master-password change re-wrapping the key
-only, record-to-id binding, per-vault salt, per-record nonce, and delete-tombstoning.
-
-The same suite exists twice:
-
-- `tests/IPasswrd.Core.Tests/VaultTests.cs` — xUnit, against the real C# core (`dotnet test`).
-- [`reference/`](reference/) — an executable Python spec of the identical construction (same Argon2id +
-  AES-256-GCM, same KEK/DEK split, same AAD). It was run green (9/9) to prove the scheme independently of
-  the C# build:
-
-  ```bash
-  cd reference && python3 test_vault_reference.py
-  ```
-
-Keeping both honest is deliberate: the Python file is the human-readable spec, the C# file is the product.
-
-Before the first public release the app also went through an adversarial security audit (red team);
-everything found was fixed and re-verified. See `SECURITY.md`.
-
-## Command line (dev)
-
-A thin console front-end over the core (`tools/IPasswrd.Cli`), for exercising the vault and imports:
+Dev CLI (`tools/IPasswrd.Cli`):
 
 ```bash
-ipasswrd init                 # create a vault (asks for a master password, twice)
-ipasswrd add [card|note|doc]  # add an item (default: account; prompts the right fields)
-ipasswrd list                 # list entries
-ipasswrd get  <id|title>      # show an entry (--show reveals password / CVC / TOTP secret)
-ipasswrd del  <id|title>      # delete an entry
-ipasswrd passwd               # change the master password
-ipasswrd gen  [length]        # generate a strong password
-ipasswrd totp <id|title>      # current 2FA (TOTP) code for an entry
-ipasswrd audit                # weak / reused password report (runs locally)
-ipasswrd import <file>        # import Chrome / Edge / Yandex / Kaspersky (--format to force)
+ipasswrd init
+ipasswrd add [card|note|doc]
+ipasswrd list
+ipasswrd get  <id|title>
+ipasswrd gen  [length]
+ipasswrd totp <id|title>
+ipasswrd audit
+ipasswrd import <file>           # Chrome / Edge / Yandex / Kaspersky
 ```
 
-Vault file: `%LOCALAPPDATA%\IPasswrd\vault.ipvault` (override with the `IPASSWRD_VAULT` env var).
+Default vault path: `%LOCALAPPDATA%\IPasswrd\vault.ipvault` (override with `IPASSWRD_VAULT`).
 
-## Threat model (what this does and does not protect)
+## Status
 
-- **Protects:** the vault at rest and in the (untrusted) sync channel. Without the master password the file
-  is opaque; tampering is always detected.
-- **Does not protect against:** a compromised device (keylogger, malware, someone with the vault already
-  unlocked). Like every password manager, IPasswrd trusts the device while unlocked.
-- **Known trade-off:** storing a login and its 2FA code (TOTP) in the same vault is a convenience choice
-  (as Apple and 1Password do). A future setting may allow keeping 2FA separate.
+The Windows app has shipped. Android and iOS apps are in progress on the same core. A later step is a shared-clipboard rework, then macOS.
 
-## Roadmap
-
-1. Encrypted core + CLI + imports + TOTP + audit + generator. **Done.**
-2. Windows app: GUI, browser autofill, passkeys, Windows Hello, sync, auto-updates. **Done — shipped.**
-3. Android app (same core, Google Drive sync). **In progress.**
-4. iOS app (same core, iCloud sync, AutoFill extension). **In progress.**
-5. Shared-clipboard rework, then macOS.
+The core scheme is pinned by tests for round-trip, wrong-password rejection, tamper detection, master-password change, record-to-id binding, per-vault salt, per-record nonce, and delete-tombstoning (`tests/IPasswrd.Core.Tests` and `reference/`). See `SECURITY.md` for the threat model: the vault is protected at rest and in the sync channel; a compromised unlocked device is out of scope.
